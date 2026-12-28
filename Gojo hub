@@ -1,0 +1,941 @@
+--==================================================
+-- blox fruit-gojo hub
+-- FPS boost and lag reduction
+--==================================================
+
+if not game:IsLoaded() then
+	game.Loaded:Wait()
+end
+
+--==================================================
+-- CONFIG (edit here)
+--==================================================
+
+local CONFIG = {
+	-- Paste your own Roblox image or decal IDs here (numbers only)
+	BACKGROUND_ID = 16449552885, -- Gojo picture behind the window
+	EYE_ID = 16449649772,        -- Gojo eye picture on the small square
+
+	EFFECTS = 0.1,        -- particle amount that stays (10%)
+	PARTICLE_SIZE = 0.5,  -- smaller particles draw much faster
+	FPS_CAP = 999,        -- needs an executor with setfpscap
+	LOW_FPS = 28,         -- below this, effects are turned off completely
+	GOOD_FPS = 45,        -- above this, effects come back
+	FRAME_BUDGET = 0.004, -- seconds of work allowed per frame
+	DECOR_SIZE = 12,      -- non-solid map pieces up to this size are deleted
+
+	-- anything with these words in its name is never deleted
+	KEEP_WORDS = { "chest", "fruit", "flower", "berry", "spawn", "quest",
+		"door", "portal", "teleport", "button", "torch", "key" },
+}
+
+--==================================================
+-- SERVICES
+--==================================================
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+
+-- running the script again replaces the old copy
+local env = (getgenv and getgenv()) or _G
+if env.GojoHubStop then pcall(env.GojoHubStop) end
+
+--==================================================
+-- LANGUAGES
+--==================================================
+
+local TEXT = {
+	ar = {
+		mode = "اختر الوضع",
+		blox = "Blox Fruit",
+		normal = "المابات العادية",
+		boost = "زيادة FPS والمحافظة على أعلى رقم",
+		showFps = "إظهار FPS",
+		back = "رجوع",
+		bloxInfo = "يحذف الملابس والشعر ورغوة البحر وديكور الماب، والتأثيرات 10%. المحذوف يرجع بعد دخول السيرفر من جديد",
+		normalInfo = "تحسين خفيف: الظلال والفلاتر والماء وجودة الرسم",
+	},
+	en = {
+		mode = "Choose a mode",
+		blox = "Blox Fruit",
+		normal = "Normal Maps",
+		boost = "Boost FPS and keep it high",
+		showFps = "Show FPS",
+		back = "Back",
+		bloxInfo = "Deletes clothes, hair, sea foam and map decoration. Effects at 10%. Rejoin to get them back",
+		normalInfo = "Light boost: shadows, filters, water and graphics quality",
+	},
+}
+
+--==================================================
+-- STATE
+--==================================================
+
+local state = {
+	running = true,
+	language = "ar",
+	profile = nil, -- nil, "blox" or "normal"
+	noEffects = false,
+	showFps = false,
+	generation = 0,
+	changedAt = 0,
+	fps = 60,
+}
+
+local connections = {}
+
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+	table.insert(connections, connection)
+	return connection
+end
+
+--==================================================
+-- SAVE AND RESTORE
+--==================================================
+
+local records = {} -- [instance] = { property = original value }
+
+local function read(object, property)
+	return object[property]
+end
+
+local function write(object, property, value)
+	object[property] = value
+end
+
+-- value may be a function of the ORIGINAL value, so nothing ever stacks
+local function set(object, property, value)
+	local record = records[object]
+	local original = record and record[property]
+
+	if original == nil then
+		local ok, current = pcall(read, object, property)
+		if not ok then return end
+		if not record then
+			record = {}
+			records[object] = record
+		end
+		record[property] = current
+		original = current
+	end
+
+	if type(value) == "function" then
+		value = value(original)
+	end
+	pcall(write, object, property, value)
+end
+
+local function restoreObject(object)
+	local record = records[object]
+	if not record then return end
+
+	for property, value in pairs(record) do
+		pcall(write, object, property, value)
+	end
+	records[object] = nil
+end
+
+-- works through a list without freezing; stops if the mode changes
+local function inBatches(list, generation, work)
+	local start = os.clock()
+	for _, item in ipairs(list) do
+		if generation ~= state.generation then return false end
+		work(item)
+		if os.clock() - start > CONFIG.FRAME_BUDGET then
+			task.wait()
+			start = os.clock()
+		end
+	end
+	return generation == state.generation
+end
+
+local function restoreAll(generation)
+	local list = {}
+	for object in pairs(records) do
+		table.insert(list, object)
+	end
+
+	if generation then
+		return inBatches(list, generation, restoreObject)
+	end
+	for _, object in ipairs(list) do
+		restoreObject(object)
+	end
+end
+
+--==================================================
+-- OPTIMIZER RULES
+--==================================================
+
+local function scaleSize(factor)
+	return function(sequence)
+		local points = {}
+		for _, k in ipairs(sequence.Keypoints) do
+			table.insert(points, NumberSequenceKeypoint.new(k.Time, k.Value * factor, k.Envelope * factor))
+		end
+		return NumberSequence.new(points)
+	end
+end
+
+local function isCharacterItem(object)
+	local model = object:FindFirstAncestorOfClass("Model")
+	while model do
+		if model:FindFirstChildOfClass("Humanoid") then return true end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return false
+end
+
+-- checks the object and the levels above it for any of the words
+local function nameHas(object, words, levels)
+	local node = object
+	for _ = 1, levels do
+		if not node or node == Workspace then break end
+		local name = string.lower(node.Name)
+		for _, word in ipairs(words) do
+			if string.find(name, word, 1, true) then return true end
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+-- deleted objects cannot be restored, so only use this on pure decoration
+local function destroy(object)
+	records[object] = nil
+	pcall(object.Destroy, object)
+end
+
+local function inMap(object)
+	local map = Workspace:FindFirstChild("Map")
+	return map ~= nil and object:IsDescendantOf(map)
+end
+
+-- small non-solid pieces (grass, leaves, pebbles) that nothing interacts with
+local function isDecoration(part)
+	if not part.Anchored or part.CanCollide or part.Transparency >= 1 then
+		return false
+	end
+	local size = part.Size
+	if math.max(size.X, size.Y, size.Z) > CONFIG.DECOR_SIZE then
+		return false
+	end
+	for _, child in ipairs(part:GetChildren()) do
+		if child:IsA("TouchTransmitter") or child:IsA("ClickDetector")
+			or child:IsA("ProximityPrompt") or child:IsA("LayerCollector") then
+			return false
+		end
+	end
+	if part.Parent:FindFirstChildOfClass("ClickDetector")
+		or part.Parent:FindFirstChildOfClass("ProximityPrompt") then
+		return false
+	end
+	return not nameHas(part, CONFIG.KEEP_WORDS, 3)
+end
+
+local function isMapExtra(object)
+	return object:IsA("Decal") or object:IsA("ParticleEmitter") or object:IsA("Trail")
+		or object:IsA("Beam") or object:IsA("Smoke") or object:IsA("Fire")
+		or object:IsA("Sparkles") or object:IsA("Light")
+		or (object:IsA("BasePart") and isDecoration(object))
+end
+
+-- particles, trails, smoke, fire and lights; returns true if it handled the object
+local function applyEffect(object)
+	local amount = state.noEffects and 0 or CONFIG.EFFECTS
+
+	if object:IsA("ParticleEmitter") then
+		set(object, "Rate", function(v) return v * amount end)
+		set(object, "Size", scaleSize(state.noEffects and 0 or CONFIG.PARTICLE_SIZE))
+	elseif object:IsA("Trail") then
+		set(object, "Lifetime", function(v) return v * amount end)
+	elseif object:IsA("Beam") then
+		set(object, "Segments", function(v) return math.min(v, 2) end)
+		set(object, "Transparency", function(v)
+			return state.noEffects and NumberSequence.new(1) or v
+		end)
+	elseif object:IsA("Smoke") or object:IsA("Fire") or object:IsA("Sparkles") or object:IsA("Light") then
+		set(object, "Enabled", false)
+	elseif object:IsA("Explosion") then
+		set(object, "Visible", false)
+	else
+		return false
+	end
+	return true
+end
+
+-- screen filters and sky layers (both modes)
+local function applyEnvironment(object)
+	if object:IsA("PostEffect") or object:IsA("Clouds") then
+		set(object, "Enabled", false)
+	elseif object:IsA("Atmosphere") then
+		set(object, "Density", 0)
+		set(object, "Haze", 0)
+		set(object, "Glare", 0)
+	else
+		return false
+	end
+	return true
+end
+
+local function applyBlox(object)
+	-- weapons and fruits keep their look, only their effects are reduced
+	if object:FindFirstAncestorWhichIsA("Tool") then
+		applyEffect(object)
+		return
+	end
+
+	-- heavy textures that nothing depends on
+	if object:IsA("SurfaceAppearance") then
+		destroy(object)
+		return
+	end
+
+	if isCharacterItem(object) then
+		if object:IsA("Clothing") or object:IsA("ShirtGraphic") or object:IsA("Accoutrement") then
+			destroy(object)
+		elseif object:IsA("MeshPart") and object.Name ~= "Head" then
+			set(object, "TextureID", "")
+		else
+			applyEffect(object)
+		end
+		return
+	end
+
+	if nameHas(object, { "foam" }, 4) then
+		if object:IsA("BasePart") or object:IsA("Decal") then
+			set(object, "Transparency", 1)
+		elseif object:IsA("ParticleEmitter") or object:IsA("Beam")
+			or object:IsA("Trail") or object:IsA("SurfaceGui") then
+			set(object, "Enabled", false)
+		end
+		return
+	end
+
+	if inMap(object) and isMapExtra(object) then
+		destroy(object)
+		return
+	end
+
+	if applyEffect(object) then return end
+
+	if object:IsA("BasePart") then
+		-- unanchored parts (boats) keep their material so their weight stays the same
+		if object.Anchored and object.Material ~= Enum.Material.ForceField then
+			set(object, "Material", Enum.Material.SmoothPlastic)
+			set(object, "Reflectance", 0)
+		end
+		if object:IsA("MeshPart") then
+			set(object, "TextureID", "")
+		end
+	elseif object:IsA("SpecialMesh") then
+		set(object, "TextureId", "")
+	elseif object:IsA("Decal") then
+		set(object, "Transparency", 1)
+	end
+end
+
+local function applyObject(object)
+	if not state.profile or not object.Parent then return end
+	if applyEnvironment(object) then return end
+	if state.profile == "blox" then
+		applyBlox(object)
+	end
+end
+
+local function applyWorld()
+	local terrain = Workspace.Terrain
+	set(Lighting, "GlobalShadows", false)
+	set(terrain, "WaterWaveSize", 0)
+	set(terrain, "WaterWaveSpeed", 0)
+	set(terrain, "WaterReflectance", 0)
+
+	if state.profile == "blox" then
+		set(Lighting, "EnvironmentDiffuseScale", 0)
+		set(Lighting, "EnvironmentSpecularScale", 0)
+		set(terrain, "Decoration", false)
+
+		-- Blox Fruits sea foam
+		local world = Workspace:FindFirstChild("_WorldOrigin")
+		local foam = world and world:FindFirstChild("Foam;")
+		if foam then destroy(foam) end
+	end
+end
+
+--==================================================
+-- MODE CONTROL
+--==================================================
+
+local rendering, originalQuality
+pcall(function()
+	rendering = settings().Rendering
+	originalQuality = rendering.QualityLevel
+end)
+
+local originalCap = 60
+pcall(function()
+	originalCap = getfpscap() or 60
+end)
+
+local function applyGlobals()
+	local on = state.profile ~= nil
+	if rendering then
+		pcall(function()
+			rendering.QualityLevel = on and Enum.QualityLevel.Level01 or originalQuality
+		end)
+	end
+	if setfpscap then
+		pcall(setfpscap, on and CONFIG.FPS_CAP or originalCap)
+	end
+end
+
+local function applyAll(generation)
+	applyWorld()
+	local list = Workspace:GetDescendants()
+	for _, object in ipairs(Lighting:GetDescendants()) do
+		table.insert(list, object)
+	end
+	inBatches(list, generation, applyObject)
+end
+
+local function setProfile(profile)
+	state.generation += 1
+	local generation = state.generation
+	state.profile = profile
+	state.noEffects = false
+	state.changedAt = os.clock()
+	applyGlobals()
+
+	task.spawn(function()
+		if restoreAll(generation) and profile then
+			applyAll(generation)
+		end
+	end)
+end
+
+local function setNoEffects(value)
+	state.noEffects = value
+	state.changedAt = os.clock()
+	state.generation += 1
+	task.spawn(applyAll, state.generation)
+end
+
+--==================================================
+-- UI HELPERS
+--==================================================
+
+local COLORS = {
+	bg = Color3.fromRGB(10, 12, 24),
+	panel = Color3.fromRGB(20, 26, 52),
+	accent = Color3.fromRGB(60, 165, 255),
+	purple = Color3.fromRGB(130, 85, 250),
+	off = Color3.fromRGB(70, 74, 95),
+	text = Color3.new(1, 1, 1),
+	dim = Color3.fromRGB(190, 205, 240),
+	good = Color3.fromRGB(80, 230, 130),
+	medium = Color3.fromRGB(255, 205, 70),
+	bad = Color3.fromRGB(255, 80, 90),
+}
+
+local function create(class, parent, properties)
+	local object = Instance.new(class)
+	for key, value in pairs(properties) do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function round(object, radius)
+	create("UICorner", object, { CornerRadius = UDim.new(0, radius) })
+end
+
+local function outline(object, thickness)
+	create("UIStroke", object, {
+		Color = COLORS.accent,
+		Thickness = thickness or 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+end
+
+local function assetImage(id)
+	if not id or id == 0 then return "" end
+	return "rbxthumb://type=Asset&id=" .. id .. "&w=420&h=420"
+end
+
+--==================================================
+-- WINDOW
+--==================================================
+
+local guiParent = player:WaitForChild("PlayerGui")
+pcall(function()
+	if gethui then guiParent = gethui() end
+end)
+
+local gui = create("ScreenGui", guiParent, {
+	Name = "GojoHub",
+	ResetOnSpawn = false,
+	DisplayOrder = 1000,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+})
+
+local SIZE = 340
+local viewport = Workspace.CurrentCamera.ViewportSize
+
+local window = create("Frame", gui, {
+	Size = UDim2.fromOffset(SIZE, SIZE),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundColor3 = COLORS.text,
+	BorderSizePixel = 0,
+	Active = true,
+	ClipsDescendants = true,
+})
+create("UIScale", window, {
+	Scale = math.clamp(math.min(viewport.X - 20, viewport.Y - 70) / SIZE, 0.6, 1),
+})
+create("UIGradient", window, {
+	Color = ColorSequence.new(Color3.fromRGB(20, 35, 80), Color3.fromRGB(35, 12, 65)),
+	Rotation = 60,
+})
+round(window, 16)
+outline(window, 2)
+
+local background = create("ImageLabel", window, {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundTransparency = 1,
+	Image = assetImage(CONFIG.BACKGROUND_ID),
+	ScaleType = Enum.ScaleType.Crop,
+})
+round(background, 16)
+
+local shade = create("Frame", window, {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = COLORS.bg,
+	BackgroundTransparency = 0.45,
+	BorderSizePixel = 0,
+	ZIndex = 2,
+})
+round(shade, 16)
+
+local header = create("TextButton", window, {
+	Size = UDim2.new(1, 0, 0, 48),
+	BackgroundColor3 = COLORS.bg,
+	BackgroundTransparency = 0.25,
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	Text = "",
+	ZIndex = 5,
+})
+
+create("TextLabel", header, {
+	Size = UDim2.new(1, -60, 1, 0),
+	Position = UDim2.fromOffset(14, 0),
+	BackgroundTransparency = 1,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 17,
+	TextColor3 = COLORS.text,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "blox fruit-gojo hub",
+})
+
+local closeButton = create("TextButton", header, {
+	Size = UDim2.fromOffset(32, 32),
+	AnchorPoint = Vector2.new(1, 0.5),
+	Position = UDim2.new(1, -8, 0.5, 0),
+	BackgroundColor3 = COLORS.bad,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 16,
+	TextColor3 = COLORS.text,
+	Text = "X",
+})
+round(closeButton, 8)
+
+local content = create("Frame", window, {
+	Size = UDim2.new(1, 0, 1, -48),
+	Position = UDim2.fromOffset(0, 48),
+	BackgroundTransparency = 1,
+	ZIndex = 4,
+})
+
+-- small square shown after pressing X
+local mini = create("ImageButton", gui, {
+	Size = UDim2.fromOffset(60, 60),
+	Position = UDim2.new(0, 14, 0.4, 0),
+	BackgroundColor3 = COLORS.bg,
+	BorderSizePixel = 0,
+	Image = assetImage(CONFIG.EYE_ID),
+	ScaleType = Enum.ScaleType.Crop,
+	Visible = false,
+})
+round(mini, 10)
+outline(mini, 2)
+
+if CONFIG.EYE_ID == 0 then
+	create("TextLabel", mini, {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBlack,
+		TextSize = 14,
+		TextColor3 = COLORS.accent,
+		Text = "GOJO",
+	})
+end
+
+-- floating FPS counter
+local fpsBox = create("TextButton", gui, {
+	Size = UDim2.fromOffset(110, 36),
+	AnchorPoint = Vector2.new(1, 0),
+	Position = UDim2.new(1, -16, 0, 60),
+	BackgroundColor3 = COLORS.bg,
+	BackgroundTransparency = 0.15,
+	AutoButtonColor = false,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 16,
+	TextColor3 = COLORS.text,
+	Text = "FPS: --",
+	Visible = false,
+})
+round(fpsBox, 10)
+outline(fpsBox)
+
+--==================================================
+-- PAGES
+--==================================================
+
+local pages = {}
+
+local function show(name)
+	content:ClearAllChildren()
+	pages[name]()
+end
+
+local function label(text, y, height, textSize, color)
+	create("TextLabel", content, {
+		Size = UDim2.new(1, -40, 0, height),
+		Position = UDim2.fromOffset(20, y),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = textSize,
+		TextWrapped = true,
+		TextColor3 = color or COLORS.text,
+		Text = text,
+	})
+end
+
+local function bigButton(text, y, color, onClick)
+	local button = create("TextButton", content, {
+		Size = UDim2.new(1, -40, 0, 64),
+		Position = UDim2.fromOffset(20, y),
+		BackgroundColor3 = color,
+		BackgroundTransparency = 0.15,
+		Font = Enum.Font.GothamBlack,
+		TextSize = 20,
+		TextColor3 = COLORS.text,
+		Text = text,
+	})
+	round(button, 12)
+	button.Activated:Connect(onClick)
+end
+
+local function backButton(target)
+	local button = create("TextButton", content, {
+		Size = UDim2.fromOffset(110, 34),
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -12),
+		BackgroundColor3 = COLORS.panel,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextColor3 = COLORS.dim,
+		Text = TEXT[state.language].back,
+	})
+	round(button, 10)
+	button.Activated:Connect(function()
+		show(target)
+	end)
+end
+
+local function switchRow(text, y, isOn, onClick)
+	local rtl = state.language == "ar"
+
+	local row = create("TextButton", content, {
+		Size = UDim2.new(1, -40, 0, 58),
+		Position = UDim2.fromOffset(20, y),
+		BackgroundColor3 = COLORS.panel,
+		BackgroundTransparency = 0.2,
+		AutoButtonColor = false,
+		Text = "",
+	})
+	round(row, 12)
+	outline(row)
+
+	create("TextLabel", row, {
+		Size = UDim2.new(1, -84, 1, 0),
+		Position = UDim2.fromOffset(rtl and 72 or 12, 0),
+		BackgroundTransparency = 1,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextWrapped = true,
+		TextColor3 = COLORS.text,
+		TextXAlignment = rtl and Enum.TextXAlignment.Right or Enum.TextXAlignment.Left,
+		Text = text,
+	})
+
+	local pill = create("Frame", row, {
+		Size = UDim2.fromOffset(48, 26),
+		Position = rtl and UDim2.new(0, 12, 0.5, -13) or UDim2.new(1, -60, 0.5, -13),
+		BorderSizePixel = 0,
+	})
+	round(pill, 13)
+
+	local knob = create("Frame", pill, {
+		Size = UDim2.fromOffset(22, 22),
+		BackgroundColor3 = COLORS.text,
+		BorderSizePixel = 0,
+	})
+	round(knob, 11)
+
+	local function paint()
+		local on = isOn()
+		pill.BackgroundColor3 = on and COLORS.accent or COLORS.off
+		knob.Position = UDim2.fromOffset(on and 24 or 2, 2)
+	end
+	paint()
+
+	row.Activated:Connect(function()
+		onClick()
+		paint()
+	end)
+end
+
+function pages.language()
+	label("اختر اللغة  |  Language", 22, 30, 17)
+	bigButton("العربية", 80, COLORS.accent, function()
+		state.language = "ar"
+		show("mode")
+	end)
+	bigButton("English", 160, COLORS.purple, function()
+		state.language = "en"
+		show("mode")
+	end)
+end
+
+function pages.mode()
+	local t = TEXT[state.language]
+	label(t.mode, 14, 30, 17)
+	bigButton(t.blox, 64, COLORS.accent, function()
+		show("blox")
+	end)
+	bigButton(t.normal, 144, COLORS.purple, function()
+		show("normal")
+	end)
+	backButton("language")
+end
+
+local function featurePage(profile)
+	local t = TEXT[state.language]
+	label(profile == "blox" and t.blox or t.normal, 10, 30, 18, COLORS.accent)
+
+	switchRow(t.boost, 50, function()
+		return state.profile == profile
+	end, function()
+		setProfile(state.profile ~= profile and profile or nil)
+	end)
+
+	switchRow(t.showFps, 118, function()
+		return state.showFps
+	end, function()
+		state.showFps = not state.showFps
+		fpsBox.Visible = state.showFps
+	end)
+
+	label(profile == "blox" and t.bloxInfo or t.normalInfo, 186, 50, 12, COLORS.dim)
+	backButton("mode")
+end
+
+function pages.blox()
+	featurePage("blox")
+end
+
+function pages.normal()
+	featurePage("normal")
+end
+
+--==================================================
+-- DRAGGING
+--==================================================
+
+local function makeDraggable(handle, target, onTap)
+	local active, from, start, moved
+
+	connect(handle.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			active, from, start, moved = input, input.Position, target.Position, false
+		end
+	end)
+
+	connect(UIS.InputChanged, function(input)
+		if not active then return end
+		local mouse = active.UserInputType == Enum.UserInputType.MouseButton1
+			and input.UserInputType == Enum.UserInputType.MouseMovement
+		if input == active or mouse then
+			local delta = input.Position - from
+			if delta.Magnitude > 6 then moved = true end
+			target.Position = UDim2.new(
+				start.X.Scale, start.X.Offset + delta.X,
+				start.Y.Scale, start.Y.Offset + delta.Y)
+		end
+	end)
+
+	connect(UIS.InputEnded, function(input)
+		if not active then return end
+		if input == active or (input.UserInputType == Enum.UserInputType.MouseButton1
+			and active.UserInputType == Enum.UserInputType.MouseButton1) then
+			active = nil
+			if onTap and not moved then onTap() end
+		end
+	end)
+end
+
+makeDraggable(header, window)
+makeDraggable(fpsBox, fpsBox)
+makeDraggable(mini, mini, function()
+	mini.Visible = false
+	window.Visible = true
+end)
+
+connect(closeButton.Activated, function()
+	window.Visible = false
+	mini.Visible = true
+end)
+
+--==================================================
+-- NEW OBJECTS AND MAINTENANCE
+--==================================================
+
+local queue, head, tail = {}, 1, 0
+
+local function enqueue(object)
+	if state.profile then
+		tail += 1
+		queue[tail] = object
+	end
+end
+
+connect(Workspace.DescendantAdded, enqueue)
+connect(Lighting.DescendantAdded, enqueue)
+
+-- new effects are handled a few at a time, so fights do not cause spikes
+connect(RunService.Heartbeat, function()
+	local start = os.clock()
+	while head <= tail do
+		local object = queue[head]
+		queue[head] = nil
+		head += 1
+		if object.Parent then applyObject(object) end
+		if os.clock() - start > CONFIG.FRAME_BUDGET then break end
+	end
+	if head > tail then head, tail = 1, 0 end
+end)
+
+task.spawn(function()
+	local ticks = 0
+	while state.running do
+		task.wait(4)
+		if not state.running then break end
+		ticks += 1
+
+		-- the game can bring shadows, clothes and hair back
+		if state.profile then
+			applyWorld()
+		end
+		if state.profile == "blox" then
+			for _, other in ipairs(Players:GetPlayers()) do
+				if other.Character then
+					for _, object in ipairs(other.Character:GetDescendants()) do
+						applyObject(object)
+					end
+				end
+			end
+		end
+
+		-- every 20 seconds: forget objects that left the game
+		if ticks % 5 == 0 then
+			for object in pairs(records) do
+				if not object:IsDescendantOf(game) then
+					restoreObject(object)
+				end
+			end
+		end
+	end
+end)
+
+--==================================================
+-- FPS COUNTER AND AUTO KEEP
+--==================================================
+
+local frames, last = 0, os.clock()
+local lowFor, goodFor = 0, 0
+
+connect(RunService.RenderStepped, function()
+	frames += 1
+	local now = os.clock()
+	local elapsed = now - last
+	if elapsed < 1 then return end
+
+	state.fps = math.floor(frames / elapsed + 0.5)
+	frames, last = 0, now
+
+	fpsBox.Text = "FPS: " .. state.fps
+	fpsBox.TextColor3 = state.fps >= 45 and COLORS.good
+		or state.fps >= 30 and COLORS.medium
+		or COLORS.bad
+
+	-- Blox mode: remove effects completely while the game is struggling
+	if state.profile ~= "blox" or now - state.changedAt < 10 then
+		lowFor, goodFor = 0, 0
+		return
+	end
+	lowFor = state.fps < CONFIG.LOW_FPS and lowFor + 1 or 0
+	goodFor = state.fps > CONFIG.GOOD_FPS and goodFor + 1 or 0
+
+	if not state.noEffects and lowFor >= 4 then
+		setNoEffects(true)
+	elseif state.noEffects and goodFor >= 20 then
+		setNoEffects(false)
+	end
+end)
+
+--==================================================
+-- STOP AND START
+--==================================================
+
+local function cleanup()
+	if not state.running then return end
+
+	state.running = false
+	state.generation += 1
+	state.profile = nil
+
+	restoreAll()
+	applyGlobals()
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+end
+
+env.GojoHubStop = function()
+	cleanup()
+	gui:Destroy()
+end
+
+connect(gui.Destroying, cleanup)
+
+show("language")
